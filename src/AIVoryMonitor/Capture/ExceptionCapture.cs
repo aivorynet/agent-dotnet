@@ -132,9 +132,13 @@ public class ExceptionCapture
             }
 
             // The backend groups equal errors and counts them, so each new exception object is sent
-            if (!_captured.TryAdd(exception, true))
+            lock (_captured)   // TryAdd exists only in .NET 8
             {
-                return;
+                if (_captured.TryGetValue(exception, out _))
+                {
+                    return;
+                }
+                _captured.Add(exception, true);
             }
 
             var exceptionData = BuildExceptionData(exception, severity, context);
