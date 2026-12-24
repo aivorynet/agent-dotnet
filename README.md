@@ -45,17 +45,17 @@ AIVoryMonitorAgent.Init(config, logger);
 Add the middleware to your ASP.NET Core application:
 
 ```csharp
-using AIVory.Monitor;
+using AIVory.Monitor.AspNetCore;
 
 var builder = WebApplication.CreateBuilder(args);
 
-// Initialize agent
-var config = AgentConfig.FromEnvironment();
-AIVoryMonitorAgent.Init(config, builder.Logging.CreateLogger<AIVoryMonitorAgent>());
+// Reads the configuration from the environment variables
+builder.Services.AddAIVoryMonitor();
 
 var app = builder.Build();
 
-// Add AIVory monitoring middleware (captures request context)
+// Starts the agent and captures request errors. Put it before the other middleware,
+// but after an exception handler such as UseExceptionHandler
 app.UseAIVoryMonitor();
 
 app.MapGet("/", () => "Hello World!");
@@ -143,11 +143,12 @@ Configure the agent via environment variables or programmatically.
 | Variable | Description | Default |
 |----------|-------------|---------|
 | `AIVORY_API_KEY` | Authentication key (required) | - |
-| `AIVORY_BACKEND_URL` | Backend WebSocket URL | `wss://api.aivory.net` |
+| `AIVORY_BACKEND_URL` | Backend WebSocket URL | `wss://api.aivory.net/ws/agent` |
 | `AIVORY_ENVIRONMENT` | Environment name (dev, staging, prod) | `production` |
-| `AIVORY_SAMPLING_RATE` | Exception sampling rate (0.0-1.0) | `1.0` |
+| `AIVORY_SAMPLING_RATE` | Exception sampling rate (0.0-1.0). A crash is always sent | `1.0` |
+| `AIVORY_CAPTURE_HANDLED` | Also report exceptions that the program catches itself | `false` |
 | `AIVORY_MAX_DEPTH` | Variable capture depth | `3` |
-| `AIVORY_DEV_MODE` | Enable debug logging | `false` |
+| `AIVORY_DEBUG` | Enable debug logging | `false` |
 
 ### Programmatic Configuration
 
@@ -258,7 +259,7 @@ The agent uses multiple mechanisms to capture exceptions:
 For each exception, the agent captures:
 
 - Full stack trace with line numbers
-- Local variables at each stack frame (up to configured depth)
+- Properties, `Data` and inner exceptions (.NET gives no access to local variables)
 - Exception type and message
 - Request context (HTTP method, path, headers, user)
 - Environment metadata (hostname, runtime version, timestamp)
@@ -276,7 +277,6 @@ For each exception, the agent captures:
 - Minimal overhead when no exceptions occur
 - Asynchronous exception processing
 - Configurable sampling to reduce load
-- Automatic throttling under high exception rates
 
 ## Troubleshooting
 
@@ -293,7 +293,7 @@ Enable debug logging:
 
 ```csharp
 var config = AgentConfig.FromEnvironment();
-config.DevMode = true;
+config.Debug = true;
 AIVoryMonitorAgent.Init(config, logger);
 ```
 

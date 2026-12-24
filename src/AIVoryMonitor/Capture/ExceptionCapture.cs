@@ -4,9 +4,8 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
-using System.Security.Cryptography;
-using System.Text;
 using AIVory.Monitor.Transport;
 
 namespace AIVory.Monitor.Capture;
@@ -18,9 +17,11 @@ public class ExceptionCapture
 {
     private readonly AgentConfig _config;
     private readonly BackendConnection _connection;
-    private readonly Random _random = new();
-    private readonly HashSet<string> _capturedFingerprints = new();
-    private readonly object _lock = new();
+    // One report per exception object: a captured error that is thrown again is not a second event.
+    private readonly ConditionalWeakTable<Exception, object> _captured = new();
+    private const int MaxValues = 1000;
+
+    [ThreadStatic] private static bool _capturing;
 
     public ExceptionCapture(AgentConfig config, BackendConnection connection)
     {
@@ -34,7 +35,10 @@ public class ExceptionCapture
     public void Install()
     {
         AppDomain.CurrentDomain.UnhandledException += OnUnhandledException;
-        AppDomain.CurrentDomain.FirstChanceException += OnFirstChanceException;
+        if (_config.CaptureHandledExceptions)
+        {
+            AppDomain.CurrentDomain.FirstChanceException += OnFirstChanceException;
+        }
         TaskScheduler.UnobservedTaskException += OnUnobservedTaskException;
 
         if (_config.Debug)
@@ -71,16 +75,15 @@ public class ExceptionCapture
         if (e.ExceptionObject is Exception ex)
         {
             CaptureException(ex, "critical");
+            // The process can end right after this handler. The runtime prints the error itself.
+            _connection.Flush();
         }
     }
 
     private void OnFirstChanceException(object? sender, System.Runtime.ExceptionServices.FirstChanceExceptionEventArgs e)
     {
-        // Only capture if sampling allows
-        if (_config.SamplingRate < 1.0 && _random.NextDouble() > _config.SamplingRate)
-        {
-            return;
-        }
+        // Not for errors of the agent itself
+        if (_capturing || BackendConnection.InAgent.Value) return;
 
         // Skip common framework exceptions that are caught and handled
         if (ShouldSkipException(e.Exception))
@@ -118,25 +121,20 @@ public class ExceptionCapture
 
     private void CaptureException(Exception exception, string severity, Dictionary<string, object?>? context = null)
     {
+        var wasCapturing = _capturing;
+        _capturing = true;
         try
         {
-            // Compute fingerprint for deduplication
-            var fingerprint = ComputeFingerprint(exception);
-
-            // Skip if we've already captured this exact exception recently
-            lock (_lock)
+            // A crash is always sent
+            if (severity != "critical" && Random.Shared.NextDouble() >= _config.SamplingRate)
             {
-                if (_capturedFingerprints.Contains(fingerprint))
-                {
-                    return;
-                }
-                _capturedFingerprints.Add(fingerprint);
+                return;
+            }
 
-                // Keep set from growing too large
-                if (_capturedFingerprints.Count > 1000)
-                {
-                    _capturedFingerprints.Clear();
-                }
+            // The backend groups equal errors and counts them, so each new exception object is sent
+            if (!_captured.TryAdd(exception, true))
+            {
+                return;
             }
 
             var exceptionData = BuildExceptionData(exception, severity, context);
@@ -154,18 +152,23 @@ public class ExceptionCapture
                 Console.WriteLine($"[AIVory Monitor] Error capturing exception: {ex.Message}");
             }
         }
+        finally
+        {
+            _capturing = wasCapturing;
+        }
     }
 
     private ExceptionData BuildExceptionData(Exception exception, string severity, Dictionary<string, object?>? context)
     {
         var stackTrace = new StackTrace(exception, true);
-        var frames = BuildStackFrames(stackTrace);
+        var budget = new int[] { MaxValues }; // values left for this event
+        var frames = BuildStackFrames(stackTrace, budget);
 
         var topFrame = frames.FirstOrDefault();
 
         // Capture exception properties as local variables
         var localVariables = new Dictionary<string, object?>();
-        var exceptionVars = CaptureExceptionAsVariables(exception);
+        var exceptionVars = CaptureExceptionAsVariables(exception, budget);
         foreach (var kvp in exceptionVars)
         {
             localVariables[kvp.Key] = kvp.Value;
@@ -188,7 +191,7 @@ public class ExceptionCapture
         };
     }
 
-    private List<StackFrameData> BuildStackFrames(StackTrace stackTrace)
+    private List<StackFrameData> BuildStackFrames(StackTrace stackTrace, int[] budget)
     {
         var frames = new List<StackFrameData>();
 
@@ -209,14 +212,14 @@ public class ExceptionCapture
                 LineNumber = frame.GetFileLineNumber(),
                 ColumnNumber = frame.GetFileColumnNumber(),
                 IsNative = fileName == null,
-                LocalVariables = CaptureLocalVariables(method)
+                LocalVariables = CaptureLocalVariables(method, budget)
             });
         }
 
         return frames;
     }
 
-    private Dictionary<string, VariableData>? CaptureLocalVariables(MethodBase method)
+    private Dictionary<string, VariableData>? CaptureLocalVariables(MethodBase method, int[] budget)
     {
         if (_config.MaxVariableDepth <= 0) return null;
 
@@ -227,6 +230,7 @@ public class ExceptionCapture
             // Capture method parameters info
             foreach (var param in method.GetParameters())
             {
+                if (budget[0]-- <= 0) break;
                 variables[$"param:{param.Name}"] = new VariableData
                 {
                     Name = param.Name ?? "unknown",
@@ -249,7 +253,7 @@ public class ExceptionCapture
     /// Since .NET doesn't provide runtime access to actual locals without debugging APIs,
     /// we extract all useful information from the exception object itself.
     /// </summary>
-    private Dictionary<string, VariableData> CaptureExceptionAsVariables(Exception exception, int depth = 0)
+    private Dictionary<string, VariableData> CaptureExceptionAsVariables(Exception exception, int[] budget, int depth = 0)
     {
         var variables = new Dictionary<string, VariableData>();
 
@@ -312,9 +316,11 @@ public class ExceptionCapture
             if (prop.Name == "StackTrace" || prop.Name == "TargetSite")
                 continue;
 
+            if (budget[0]-- <= 0) break;
+
             try
             {
-                var value = prop.GetValue(exception);
+                var value = ReadProperty(exception, prop);
                 variables[$"prop:{prop.Name}"] = CaptureValue(prop.Name, value, prop.PropertyType, depth + 1);
             }
             catch
@@ -330,7 +336,7 @@ public class ExceptionCapture
             var count = 0;
             foreach (var key in exception.Data.Keys)
             {
-                if (count >= _config.MaxCollectionSize) break;
+                if (count >= _config.MaxCollectionSize || budget[0]-- <= 0) break;
                 try
                 {
                     var keyStr = key?.ToString() ?? "null";
@@ -355,9 +361,9 @@ public class ExceptionCapture
         }
 
         // Capture inner exception
-        if (exception.InnerException != null)
+        if (exception.InnerException != null && budget[0]-- > 0)
         {
-            var innerVars = CaptureExceptionAsVariables(exception.InnerException, depth + 1);
+            var innerVars = CaptureExceptionAsVariables(exception.InnerException, budget, depth + 1);
             variables["InnerException"] = new VariableData
             {
                 Name = "InnerException",
@@ -374,6 +380,7 @@ public class ExceptionCapture
             var innerChildren = new Dictionary<string, VariableData>();
             for (int i = 0; i < Math.Min(aggEx.InnerExceptions.Count, _config.MaxCollectionSize); i++)
             {
+                if (budget[0]-- <= 0) break;
                 var inner = aggEx.InnerExceptions[i];
                 innerChildren[$"[{i}]"] = new VariableData
                 {
@@ -381,7 +388,7 @@ public class ExceptionCapture
                     Type = inner.GetType().Name,
                     Value = TruncateString(inner.Message),
                     IsNull = false,
-                    Children = CaptureExceptionAsVariables(inner, depth + 1)
+                    Children = CaptureExceptionAsVariables(inner, budget, depth + 1)
                 };
             }
 
@@ -396,6 +403,14 @@ public class ExceptionCapture
         }
 
         return variables;
+    }
+
+    // An auto-property is read through its field, so no code of the program runs.
+    // Other getters may have side effects, but we cannot tell: they are called as before.
+    private static object? ReadProperty(object target, PropertyInfo property)
+    {
+        var field = property.DeclaringType?.GetField($"<{property.Name}>k__BackingField", BindingFlags.NonPublic | BindingFlags.Instance);
+        return field != null ? field.GetValue(target) : property.GetValue(target);
     }
 
     private VariableData CaptureValue(string name, object? value, Type type, int depth)
@@ -451,12 +466,8 @@ public class ExceptionCapture
         // Arrays and collections
         if (type.IsArray || (type.IsGenericType && type.GetGenericTypeDefinition() == typeof(List<>)))
         {
-            var collection = value as System.Collections.IEnumerable;
-            var count = 0;
-            if (collection != null)
-            {
-                foreach (var _ in collection) count++;
-            }
+            // Arrays and lists know their size. Do not enumerate them.
+            var count = (value as System.Collections.ICollection)?.Count ?? 0;
             return new VariableData
             {
                 Name = name,
@@ -481,31 +492,5 @@ public class ExceptionCapture
         if (str == null) return "";
         if (str.Length <= _config.MaxStringLength) return str;
         return str.Substring(0, _config.MaxStringLength);
-    }
-
-    private string ComputeFingerprint(Exception exception)
-    {
-        var stackTrace = new StackTrace(exception, false);
-        var topFrames = stackTrace.GetFrames()?.Take(3) ?? Array.Empty<StackFrame>();
-
-        var sb = new StringBuilder();
-        sb.Append(exception.GetType().FullName);
-        sb.Append(':');
-
-        foreach (var frame in topFrames)
-        {
-            var method = frame.GetMethod();
-            if (method != null)
-            {
-                sb.Append(method.DeclaringType?.FullName);
-                sb.Append('.');
-                sb.Append(method.Name);
-                sb.Append(':');
-            }
-        }
-
-        using var sha256 = SHA256.Create();
-        var hash = sha256.ComputeHash(Encoding.UTF8.GetBytes(sb.ToString()));
-        return Convert.ToHexString(hash).ToLower();
     }
 }

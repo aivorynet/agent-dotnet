@@ -1,8 +1,10 @@
 using System;
-using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Diagnostics;
 using System.Net.WebSockets;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
@@ -16,19 +18,24 @@ public class BackendConnection : IDisposable
 {
     private readonly AgentConfig _config;
     private readonly ILogger? _logger;
-    private readonly ConcurrentQueue<string> _messageQueue = new();
+    private const int MaxPending = 100;
+
+    // Set inside the connection loop, so the agent does not capture its own connection errors.
+    internal static readonly AsyncLocal<bool> InAgent = new();
+
+    // Messages that wait for the connection, oldest first. Guarded by itself.
+    private readonly Queue<string> _pending = new();
     private readonly SemaphoreSlim _sendLock = new(1, 1);
 
     private ClientWebSocket? _webSocket;
     private CancellationTokenSource? _cts;
-    private Task? _receiveTask;
-    private Task? _heartbeatTask;
-    private Task? _sendTask;
 
     private int _reconnectAttempts = 0;
-    private bool _isConnected = false;
+    private volatile bool _isConnected = false;
+    private volatile bool _registered = false;
+    private volatile bool _stopped = false;
     private bool _isDisposed = false;
-    private bool _authFailed = false;
+    private volatile bool _authFailed = false;
     private string? _agentId;
 
     public event Action<JsonElement>? OnMessage;
@@ -45,39 +52,96 @@ public class BackendConnection : IDisposable
     }
 
     /// <summary>
-    /// Connects to the backend WebSocket server.
+    /// Connects to the backend WebSocket server and keeps the connection up.
+    /// The task completes when the first connection is open, or when the agent stops.
     /// </summary>
-    public async Task ConnectAsync(CancellationToken cancellationToken = default)
+    public Task ConnectAsync(CancellationToken cancellationToken = default)
     {
         if (_isDisposed) throw new ObjectDisposedException(nameof(BackendConnection));
 
         _cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        _stopped = false;
+        var token = _cts.Token;
+        var connected = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _ = Task.Run(() => RunAsync(connected, token));
+        return connected.Task;
+    }
 
-        try
+    private async Task RunAsync(TaskCompletionSource connected, CancellationToken cancellationToken)
+    {
+        InAgent.Value = true;
+
+        // No limit: an agent that gives up during an outage stays silent until the next restart.
+        while (!cancellationToken.IsCancellationRequested && !_authFailed)
         {
-            _webSocket = new ClientWebSocket();
-            _webSocket.Options.SetRequestHeader("X-Agent-Key", _config.ApiKey);
+            using var session = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            try
+            {
+                _webSocket = new ClientWebSocket();
+                _webSocket.Options.SetRequestHeader("X-Agent-Key", _config.ApiKey);
 
-            Log($"Connecting to {_config.BackendUrl}...");
-            await _webSocket.ConnectAsync(new Uri(_config.BackendUrl), _cts.Token);
+                Log($"Connecting to {_config.BackendUrl}...");
+                await _webSocket.ConnectAsync(new Uri(_config.BackendUrl), cancellationToken);
 
-            _isConnected = true;
-            _reconnectAttempts = 0;
-            Log("Connected to backend");
+                _isConnected = true;
+                Log("Connected to backend");
 
-            // Start background tasks
-            _receiveTask = ReceiveLoopAsync(_cts.Token);
-            _heartbeatTask = HeartbeatLoopAsync(_cts.Token);
-            _sendTask = SendLoopAsync(_cts.Token);
+                await RegisterAsync();
+                connected.TrySetResult();
 
-            // Register with backend
-            await RegisterAsync();
+                var send = SendLoopAsync(session.Token);
+                var heartbeat = HeartbeatLoopAsync(session.Token);
+                await ReceiveLoopAsync(session.Token);
+                session.Cancel();
+                await Task.WhenAll(send, heartbeat);
+            }
+            catch (Exception ex)
+            {
+                if (!cancellationToken.IsCancellationRequested)
+                {
+                    Log($"Connection failed: {ex.Message}", LogLevel.Error);
+                }
+            }
+            finally
+            {
+                session.Cancel();
+                _isConnected = false;
+                _registered = false;
+                _webSocket?.Dispose();
+            }
+
+            if (cancellationToken.IsCancellationRequested || _authFailed) break;
+
+            _reconnectAttempts++;
+            var delay = Math.Min(1000 * (1 << Math.Min(_reconnectAttempts, 6)), 60000);
+            Log($"Reconnecting in {delay}ms (attempt {_reconnectAttempts})...");
+            try
+            {
+                await Task.Delay(delay, cancellationToken);
+            }
+            catch (OperationCanceledException) { break; }
         }
-        catch (Exception ex)
+
+        connected.TrySetResult();
+    }
+
+    /// <summary>
+    /// Waits until each queued message is sent (default: 3 seconds).
+    /// Returns false when the time is over first.
+    /// </summary>
+    public bool Flush(TimeSpan? timeout = null)
+    {
+        var limit = timeout ?? TimeSpan.FromSeconds(3);
+        var watch = Stopwatch.StartNew();
+
+        while (true)
         {
-            Log($"Connection failed: {ex.Message}", LogLevel.Error);
-            _isConnected = false;
-            await ScheduleReconnectAsync();
+            lock (_pending)
+            {
+                if (_pending.Count == 0) return true;
+            }
+            if (_stopped || watch.Elapsed >= limit) return false;
+            Thread.Sleep(10);
         }
     }
 
@@ -86,20 +150,21 @@ public class BackendConnection : IDisposable
     /// </summary>
     public async Task DisconnectAsync()
     {
+        _stopped = true;
         _isConnected = false;
-        _cts?.Cancel();
 
-        if (_webSocket?.State == WebSocketState.Open)
+        var socket = _webSocket;
+        if (socket?.State == WebSocketState.Open)
         {
             try
             {
-                await _webSocket.CloseAsync(WebSocketCloseStatus.NormalClosure, "Disconnecting", CancellationToken.None);
+                using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(1));
+                await socket.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "Disconnecting", limit.Token);
             }
             catch { }
         }
 
-        _webSocket?.Dispose();
-        _webSocket = null;
+        _cts?.Cancel();
 
         Log("Disconnected from backend");
     }
@@ -110,26 +175,15 @@ public class BackendConnection : IDisposable
     /// </summary>
     public void SendException(ExceptionData exception)
     {
+        // Serialize the object itself, so the JSON property names of ExceptionData apply.
+        var payload = JsonSerializer.SerializeToNode(exception)!.AsObject();
+        payload["agent_id"] = _agentId;
+        payload["environment"] = _config.Environment;
+
         var message = new
         {
             type = "exception",
-            payload = new
-            {
-                exception.ExceptionType,
-                exception.Message,
-                exception.FilePath,
-                exception.LineNumber,
-                exception.MethodName,
-                exception.ClassName,
-                exception.Severity,
-                exception.Runtime,
-                exception.RuntimeVersion,
-                exception.StackTrace,
-                exception.LocalVariables,
-                exception.RequestContext,
-                agent_id = _agentId,
-                environment = _config.Environment
-            },
+            payload,
             timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
         };
 
@@ -173,7 +227,8 @@ public class BackendConnection : IDisposable
             type = "register",
             payload = new
             {
-                agent_key = _config.ApiKey,
+                api_key = _config.ApiKey,
+                agent_version = typeof(BackendConnection).Assembly.GetName().Version?.ToString(3),
                 runtime = "dotnet",
                 runtime_version = System.Runtime.InteropServices.RuntimeInformation.FrameworkDescription,
                 hostname = System.Environment.MachineName,
@@ -187,8 +242,16 @@ public class BackendConnection : IDisposable
 
     private void QueueMessage(object message)
     {
-        var json = JsonSerializer.Serialize(message);
-        _messageQueue.Enqueue(json);
+        // Scrub works on a JSON copy. The data of the program does not change.
+        var node = JsonSerializer.SerializeToNode(message)!;
+        Scrubber.Scrub(node["payload"]);
+        var json = node.ToJsonString();
+
+        lock (_pending)
+        {
+            if (_pending.Count >= MaxPending) _pending.Dequeue(); // the oldest message goes
+            _pending.Enqueue(json);
+        }
     }
 
     private async Task SendMessageAsync(object message)
@@ -209,37 +272,47 @@ public class BackendConnection : IDisposable
         }
     }
 
+    // A message leaves the queue only after it was sent.
     private async Task SendLoopAsync(CancellationToken cancellationToken)
     {
         while (!cancellationToken.IsCancellationRequested && IsConnected)
         {
             try
             {
-                if (_messageQueue.TryDequeue(out var json))
+                string? json = null;
+                if (_registered)
                 {
-                    var bytes = Encoding.UTF8.GetBytes(json);
-                    await _sendLock.WaitAsync(cancellationToken);
-                    try
-                    {
-                        if (_webSocket?.State == WebSocketState.Open)
-                        {
-                            await _webSocket.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true, cancellationToken);
-                        }
-                    }
-                    finally
-                    {
-                        _sendLock.Release();
-                    }
+                    lock (_pending) _pending.TryPeek(out json);
                 }
-                else
+
+                if (json == null)
                 {
-                    await Task.Delay(100, cancellationToken);
+                    await Task.Delay(20, cancellationToken);
+                    continue;
+                }
+
+                var bytes = Encoding.UTF8.GetBytes(json);
+                await _sendLock.WaitAsync(cancellationToken);
+                try
+                {
+                    await _webSocket!.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true, cancellationToken);
+                }
+                finally
+                {
+                    _sendLock.Release();
+                }
+
+                lock (_pending)
+                {
+                    if (_pending.TryPeek(out var head) && ReferenceEquals(head, json)) _pending.Dequeue();
                 }
             }
             catch (OperationCanceledException) { break; }
             catch (Exception ex)
             {
                 Log($"Send error: {ex.Message}", LogLevel.Error);
+                _webSocket?.Abort(); // ends the receive loop, then reconnect
+                break;
             }
         }
     }
@@ -250,31 +323,18 @@ public class BackendConnection : IDisposable
 
         while (!cancellationToken.IsCancellationRequested && IsConnected)
         {
-            try
-            {
-                var result = await _webSocket!.ReceiveAsync(new ArraySegment<byte>(buffer), cancellationToken);
+            var result = await _webSocket!.ReceiveAsync(new ArraySegment<byte>(buffer), cancellationToken);
 
-                if (result.MessageType == WebSocketMessageType.Close)
-                {
-                    Log("Server closed connection");
-                    _isConnected = false;
-                    await ScheduleReconnectAsync();
-                    break;
-                }
-
-                if (result.MessageType == WebSocketMessageType.Text)
-                {
-                    var json = Encoding.UTF8.GetString(buffer, 0, result.Count);
-                    HandleMessage(json);
-                }
-            }
-            catch (OperationCanceledException) { break; }
-            catch (WebSocketException ex)
+            if (result.MessageType == WebSocketMessageType.Close)
             {
-                Log($"WebSocket error: {ex.Message}", LogLevel.Error);
-                _isConnected = false;
-                await ScheduleReconnectAsync();
+                Log("Server closed connection");
                 break;
+            }
+
+            if (result.MessageType == WebSocketMessageType.Text)
+            {
+                var json = Encoding.UTF8.GetString(buffer, 0, result.Count);
+                HandleMessage(json);
             }
         }
     }
@@ -318,12 +378,17 @@ public class BackendConnection : IDisposable
             switch (type)
             {
                 case "registered":
+                    _reconnectAttempts = 0;
+                    _registered = true;
                     if (root.TryGetProperty("payload", out var payload) &&
                         payload.TryGetProperty("agent_id", out var agentIdElement))
                     {
                         _agentId = agentIdElement.GetString();
                         Log($"Registered with agent ID: {_agentId}");
                     }
+                    break;
+
+                case "heartbeat_ack":
                     break;
 
                 case "set_breakpoint":
@@ -370,32 +435,6 @@ public class BackendConnection : IDisposable
         catch (Exception ex)
         {
             Log($"Error handling message: {ex.Message}", LogLevel.Error);
-        }
-    }
-
-    private async Task ScheduleReconnectAsync()
-    {
-        if (_authFailed)
-        {
-            Log("Authentication failed - not reconnecting", LogLevel.Error);
-            return;
-        }
-
-        if (_config.MaxReconnectAttempts > 0 && _reconnectAttempts >= _config.MaxReconnectAttempts)
-        {
-            Log("Max reconnection attempts reached", LogLevel.Error);
-            return;
-        }
-
-        _reconnectAttempts++;
-        var delay = Math.Min(1000 * (1 << _reconnectAttempts), 60000);
-
-        Log($"Reconnecting in {delay}ms (attempt {_reconnectAttempts})...");
-        await Task.Delay(delay);
-
-        if (!_isDisposed)
-        {
-            await ConnectAsync();
         }
     }
 

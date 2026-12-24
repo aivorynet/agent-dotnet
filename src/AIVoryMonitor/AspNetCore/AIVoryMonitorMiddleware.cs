@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Threading.Tasks;
+using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
@@ -27,7 +28,8 @@ public class AIVoryMonitorMiddleware
         {
             await _next(context);
         }
-        catch (Exception ex)
+        // A client that goes away is not an error
+        catch (Exception ex) when (!(ex is OperationCanceledException && context.RequestAborted.IsCancellationRequested))
         {
             // Capture exception with request context
             var requestContext = BuildRequestContext(context);
@@ -68,6 +70,8 @@ public static class AIVoryMonitorMiddlewareExtensions
     /// </summary>
     public static IApplicationBuilder UseAIVoryMonitor(this IApplicationBuilder app)
     {
+        // Starts the agent of AddAIVoryMonitor. Nothing to do when the program called Init itself.
+        app.ApplicationServices.GetService<AIVoryMonitorAgent>();
         return app.UseMiddleware<AIVoryMonitorMiddleware>();
     }
 
@@ -83,17 +87,9 @@ public static class AIVoryMonitorMiddlewareExtensions
         services.AddSingleton(sp =>
         {
             var logger = sp.GetService<ILogger<AIVoryMonitorAgent>>();
-            return new AIVoryMonitorAgent(config, logger);
+            return AIVoryMonitorAgent.Init(config, logger);
         });
 
         return services;
     }
-}
-
-/// <summary>
-/// IApplicationBuilder interface for compatibility.
-/// </summary>
-public interface IApplicationBuilder
-{
-    IApplicationBuilder UseMiddleware<T>() where T : class;
 }

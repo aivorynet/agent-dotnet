@@ -106,6 +106,7 @@ public class AIVoryMonitorAgent : IDisposable
         if (!_started) return;
 
         _exceptionCapture.Uninstall();
+        _connection.Flush();
         _ = _connection.DisconnectAsync();
 
         _started = false;
@@ -124,6 +125,12 @@ public class AIVoryMonitorAgent : IDisposable
         if (!_started) return;
         _exceptionCapture.Capture(exception, context);
     }
+
+    /// <summary>
+    /// Waits until each captured event is sent (default: 3 seconds).
+    /// Returns false when the time is over first.
+    /// </summary>
+    public bool Flush(TimeSpan? timeout = null) => _connection.Flush(timeout);
 
     /// <summary>
     /// Captures an exception and returns it for re-throwing.

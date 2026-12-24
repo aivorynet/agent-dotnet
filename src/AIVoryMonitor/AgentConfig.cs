@@ -38,7 +38,7 @@ public class AgentConfig
     /// <summary>
     /// Maximum depth for variable capture in stack frames.
     /// </summary>
-    public int MaxVariableDepth { get; set; } = 10;
+    public int MaxVariableDepth { get; set; } = 3;
 
     /// <summary>
     /// Maximum string length for captured variables.
@@ -49,6 +49,12 @@ public class AgentConfig
     /// Maximum collection size for captured variables.
     /// </summary>
     public int MaxCollectionSize { get; set; } = 100;
+
+    /// <summary>
+    /// Also report exceptions that the program catches itself. Off by default: many programs
+    /// and libraries throw and catch as a normal step.
+    /// </summary>
+    public bool CaptureHandledExceptions { get; set; } = false;
 
     /// <summary>
     /// Enable debug logging.
@@ -66,8 +72,8 @@ public class AgentConfig
     public int HeartbeatIntervalMs { get; set; } = 30000;
 
     /// <summary>
-    /// Maximum reconnection attempts before giving up.
-    /// Set to 0 for unlimited reconnection (default).
+    /// Not used. The agent reconnects without a limit until the key is rejected or it stops.
+    /// Kept so that existing code compiles.
     /// </summary>
     public int MaxReconnectAttempts { get; set; } = 0;
 
@@ -83,7 +89,8 @@ public class AgentConfig
             Environment = GetEnvOrDefault("AIVORY_ENVIRONMENT", "production"),
             ApplicationName = System.Environment.GetEnvironmentVariable("AIVORY_APP_NAME"),
             SamplingRate = double.TryParse(System.Environment.GetEnvironmentVariable("AIVORY_SAMPLING_RATE"), out var rate) ? rate : 1.0,
-            MaxVariableDepth = int.TryParse(System.Environment.GetEnvironmentVariable("AIVORY_MAX_DEPTH"), out var depth) ? depth : 10,
+            MaxVariableDepth = int.TryParse(System.Environment.GetEnvironmentVariable("AIVORY_MAX_DEPTH"), out var depth) ? depth : 3,
+            CaptureHandledExceptions = GetEnvOrDefault("AIVORY_CAPTURE_HANDLED", "false").ToLower() == "true",
             Debug = GetEnvOrDefault("AIVORY_DEBUG", "false").ToLower() == "true",
             EnableBreakpoints = GetEnvOrDefault("AIVORY_ENABLE_BREAKPOINTS", "true").ToLower() == "true"
         };
