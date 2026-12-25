@@ -2,6 +2,8 @@ name: Release and Publish
 on:
   push:
     tags: ['v*']
+  # Publishes the version of the chosen branch again, without a new GitHub release
+  workflow_dispatch:
 permissions:
   contents: write
 jobs:
@@ -15,6 +17,7 @@ jobs:
       - run: dotnet restore src/AIVoryMonitor/AIVoryMonitor.csproj
       - run: dotnet build src/AIVoryMonitor/AIVoryMonitor.csproj --no-restore
   release:
+    if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     needs: ci
     permissions:
@@ -27,11 +30,20 @@ jobs:
   publish:
     runs-on: ubuntu-latest
     needs: ci
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '8.0.x'
       - run: dotnet pack src/AIVoryMonitor/AIVoryMonitor.csproj --configuration Release -o ./nupkgs
+      # Trusted publishing: nuget.org gives a key for one hour, there is no stored key
+      - name: NuGet login
+        id: login
+        uses: NuGet/login@v1
+        with:
+          user: madppiper
       - name: Publish to NuGet
-        run: dotnet nuget push ./nupkgs/*.nupkg --api-key ${{ secrets.NUGET_API_KEY }} --source https://api.nuget.org/v3/index.json --skip-duplicate
+        run: dotnet nuget push ./nupkgs/*.nupkg --api-key ${{ steps.login.outputs.NUGET_API_KEY }} --source https://api.nuget.org/v3/index.json --skip-duplicate
